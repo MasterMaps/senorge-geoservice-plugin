@@ -12,6 +12,7 @@ license = "BSD-3-Clause"
 authors = [{ name = "DHIS2 for Climate & Health" }]
 keywords = ["open-geo-service", "senorge", "climate", "dhis2"]
 dependencies = [
+    "httpx",
     "open-geo-service",
 ]
 

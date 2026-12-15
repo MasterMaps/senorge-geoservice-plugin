@@ -33,3 +33,42 @@ def test_templates_parse():
 def test_plugin_class_matches_template_crs():
     assert SeNorgePlugin.crs == 32633
     assert SeNorgePlugin(variable="tg") is not None
+
+
+def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_down(monkeypatch):
+    """A 404 is a year not published yet; a 502 is raised after one request, not ~70 (CLIM-2273)."""
+    import asyncio
+    from datetime import date
+
+    import httpx
+    import numpy as np
+    import pytest
+    import xarray as xr
+
+    from senorge_geoservice_plugin.rasters import senorge
+
+    year = date.today().year
+    heads: list[str] = []
+    down = False
+
+    def head(url, **_):
+        heads.append(url)
+        status = 502 if down else (404 if f"_{year}.nc" in url else 200)
+        return httpx.Response(status, request=httpx.Request("HEAD", url))
+
+    def open_dataset(url, **_):
+        assert f"_{year - 1}.nc" in url
+        return xr.Dataset(coords={"time": np.array([f"{year - 1}-12-30T06:00"], dtype="datetime64[ns]")})
+
+    monkeypatch.setattr(senorge.httpx, "head", head)
+    monkeypatch.setattr(senorge.xr, "open_dataset", open_dataset)
+    plugin = SeNorgePlugin(variable="tg")
+
+    periods = asyncio.run(plugin.periods(f"{year - 1}-12-29", f"{year}-01-05"))
+    assert periods == [f"{year - 1}-12-29", f"{year - 1}-12-30"]
+
+    heads.clear()
+    down = True
+    with pytest.raises(httpx.HTTPStatusError, match="502"):
+        asyncio.run(plugin.periods(f"{year - 1}-12-29", f"{year}-01-05"))
+    assert len(heads) == 1
