@@ -27,6 +27,7 @@ import logging
 from datetime import date
 from typing import Any
 
+import httpx
 import numpy as np
 import xarray as xr
 
@@ -87,14 +88,17 @@ class SeNorgePlugin(BaseDatasetPlugin):
 
         seNorge_2018 lags real time and the current-year file is filled incrementally, so
         probe the annual files newest-first and read the last ``time`` value of the first
-        one that opens. Falls back to the data start if none are reachable.
+        one that is published. Falls back to the data start if none is.
+
+        A file THREDDS answers 404 for is not published yet. Any other failure, THREDDS down
+        or answering 502, is raised after one request, rather than probing every year back to
+        1957: Open Geo Service tells the caller the source could not be reached.
         """
         for year in range(date.today().year, DATA_START_YEAR - 1, -1):
             url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
-            try:
-                ds = xr.open_dataset(url, engine="netcdf4", chunks={})
-            except (OSError, RuntimeError, ValueError):
-                continue  # year not published yet (or transient) — try the previous one
+            if not _published(url):
+                continue
+            ds = xr.open_dataset(url, engine="netcdf4", chunks={})
             try:
                 last = ds["time"].values[-1]
             finally:
@@ -110,6 +114,9 @@ class SeNorgePlugin(BaseDatasetPlugin):
         if self._cache_year != year:
             url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
             logger.info("Opening seNorge annual file for %d: %s", year, url)
+            # The netCDF library reports THREDDS down as a bare I/O error; this says so first.
+            if not _published(url):
+                raise FileNotFoundError(f"seNorge has no file for {year} at {url}")
             self._cache_ds = xr.open_dataset(url, engine="netcdf4", chunks={})
             self._cache_year = year
         assert self._cache_ds is not None
@@ -118,3 +125,12 @@ class SeNorgePlugin(BaseDatasetPlugin):
         logger.info("Fetching seNorge %s", day)
         ds = self._cache_ds[[self.variable]].sel(time=slice(day, day)).rio.write_crs(self.crs)
         return normalize_period(ds, variable=self.variable, bbox=bbox).load()
+
+
+def _published(url: str) -> bool:
+    """Whether THREDDS serves the OPeNDAP file at ``url``: False for a 404, raised for any other failure."""
+    response = httpx.head(f"{url}.dds", timeout=60, follow_redirects=True)
+    if response.status_code == 404:
+        return False
+    response.raise_for_status()
+    return True
