@@ -77,7 +77,7 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
 def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeout(
     monkeypatch, tmp_path
 ):
-    """THREDDS is asked for the extent, not all Norway, and a stalled read fails (CLIM-2103)."""
+    """THREDDS is asked for the extent only; a stalled or cut-off read fails (CLIM-2103)."""
     import asyncio
     import re
     import threading
@@ -105,6 +105,7 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
 
     requested = []
     stall = threading.Event()
+    cut_off = threading.Event()
 
     class Thredds(BaseHTTPRequestHandler):
         """Answers a DAP2 request as THREDDS does: the DDS, a Data line, then XDR float32."""
@@ -122,6 +123,8 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
             values = raw[key]
             body = b"Dataset {\n    Float32 tg;\n} seNorge;\nData:\n"
             body += np.array([values.size] * 2, ">i4").tobytes() + values.astype(">f4").tobytes()
+            if cut_off.is_set():
+                body = body[:-4]
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -144,6 +147,9 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     expected = np.where(raw[0] == np.float32(-999.99), np.nan, raw[0])[rows, columns]
     np.testing.assert_array_equal(ds["tg"].values.ravel(), expected.ravel())
 
+    cut_off.set()
+    with pytest.raises(ValueError, match="cut off"):
+        asyncio.run(plugin.fetch_period("1996-03-02", bbox))
     stall.set()
     with pytest.raises(httpx.ReadTimeout):
         asyncio.run(plugin.fetch_period("1996-03-02", bbox))

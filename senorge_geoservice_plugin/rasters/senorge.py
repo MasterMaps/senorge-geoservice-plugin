@@ -180,6 +180,8 @@ def _read_day(
     count = int.from_bytes(data[:4], "big")
     if count != shape[0] * shape[1] * shape[2]:
         raise ValueError(f"OPeNDAP returned {count} values for {variable}, expected {shape}")
+    if len(data) < 8 + 4 * count:
+        raise ValueError(f"OPeNDAP response for {variable} from {url} was cut off")
     return np.frombuffer(data, dtype=">f4", count=count, offset=8).astype(np.float32).reshape(shape)
 
 def _published(url: str) -> bool:
