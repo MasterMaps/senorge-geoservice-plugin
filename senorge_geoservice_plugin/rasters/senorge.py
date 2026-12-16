@@ -98,7 +98,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
             url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
             if not _published(url):
                 continue
-            ds = xr.open_dataset(url, engine="netcdf4", chunks={})
+            ds = xr.open_dataset(url, engine="netcdf4")
             try:
                 last = ds["time"].values[-1]
             finally:
@@ -117,7 +117,9 @@ class SeNorgePlugin(BaseDatasetPlugin):
             # The netCDF library reports THREDDS down as a bare I/O error; this says so first.
             if not _published(url):
                 raise FileNotFoundError(f"seNorge has no file for {year} at {url}")
-            self._cache_ds = xr.open_dataset(url, engine="netcdf4", chunks={})
+            # Without dask chunks, the clip to bbox reaches the OPeNDAP request, so only the
+            # extent is sent. With them, every day of all Norway would be (1550 x 1195 cells).
+            self._cache_ds = xr.open_dataset(url, engine="netcdf4")
             self._cache_year = year
         assert self._cache_ds is not None
 
