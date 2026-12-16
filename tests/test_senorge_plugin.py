@@ -72,3 +72,41 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
     with pytest.raises(httpx.HTTPStatusError, match="502"):
         asyncio.run(plugin.periods(f"{year - 1}-12-29", f"{year}-01-05"))
     assert len(heads) == 1
+
+
+def test_a_period_is_read_from_the_source_only_within_the_bbox(monkeypatch, tmp_path):
+    """THREDDS is asked for the extent, not every day of all Norway (CLIM-2103)."""
+    import asyncio
+
+    import numpy as np
+    import xarray as xr
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
+    from senorge_geoservice_plugin.rasters import senorge
+
+    # A coarse grid shaped like seNorge's (UTM 33, one chunk per day), larger than the bbox.
+    x = -100_000.0 + 10_000 * np.arange(60)
+    y = 6_400_000.0 + 10_000 * np.arange(60)
+    time = np.array(["1996-03-01", "1996-03-02"], dtype="datetime64[ns]")
+    tg = (("time", "Y", "X"), np.ones((2, 60, 60), "float32"))
+    source = xr.Dataset({"tg": tg}, coords={"time": time, "Y": y, "X": x})
+    source.to_netcdf(tmp_path / "seNorge2018_1996.nc", encoding={"tg": {"chunksizes": (1, 60, 60)}})
+    monkeypatch.setattr(senorge, "THREDDS_BASE", str(tmp_path))
+    monkeypatch.setattr(senorge, "_published", lambda url: True)
+
+    requested = []
+    getitem = NetCDF4ArrayWrapper._getitem
+
+    def record(self, key):
+        if self.variable_name == "tg":
+            requested.append(key)
+        return getitem(self, key)
+
+    monkeypatch.setattr(NetCDF4ArrayWrapper, "_getitem", record)
+    plugin = SeNorgePlugin(variable="tg")
+    ds = asyncio.run(plugin.fetch_period("1996-03-01", [5.14, 59.46, 10.95, 61.07]))
+
+    assert 0 < ds.sizes["y"] * ds.sizes["x"] < 60 * 60
+    [(days, rows, columns)] = requested
+    shape = (days.stop - days.start, rows.stop - rows.start, columns.stop - columns.start)
+    assert shape == (1, ds.sizes["y"], ds.sizes["x"])
