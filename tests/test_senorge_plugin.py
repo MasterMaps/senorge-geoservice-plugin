@@ -77,7 +77,7 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
 def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeout(
     monkeypatch, tmp_path
 ):
-    """THREDDS is asked for the extent only; a stalled or cut-off read fails (CLIM-2103)."""
+    """THREDDS is asked for the extent only; a failed read is tried once more (CLIM-2103)."""
     import asyncio
     import re
     import threading
@@ -105,7 +105,7 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
 
     requested = []
     stall = threading.Event()
-    cut_off = threading.Event()
+    cut_offs = [0]  # how many of the next responses to cut off
 
     class Thredds(BaseHTTPRequestHandler):
         """Answers a DAP2 request as THREDDS does: the DDS, a Data line, then XDR float32."""
@@ -123,7 +123,8 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
             values = raw[key]
             body = b"Dataset {\n    Float32 tg;\n} seNorge;\nData:\n"
             body += np.array([values.size] * 2, ">i4").tobytes() + values.astype(">f4").tobytes()
-            if cut_off.is_set():
+            if cut_offs[0]:
+                cut_offs[0] -= 1
                 body = body[:-4]
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -135,6 +136,7 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     # The file is opened from disk; the day's values are read from the server.
     monkeypatch.setattr(senorge, "THREDDS_BASE", str(tmp_path))
     monkeypatch.setattr(senorge, "READ_TIMEOUT", httpx.Timeout(1.0))
+    monkeypatch.setattr(senorge, "READ_RETRY_PAUSE", 0)
     plugin = SeNorgePlugin(variable="tg")
     plugin._client.base_url = f"http://127.0.0.1:{server.server_address[1]}"
     bbox = [5.14, 59.46, 10.95, 61.07]
@@ -147,7 +149,10 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     expected = np.where(raw[0] == np.float32(-999.99), np.nan, raw[0])[rows, columns]
     np.testing.assert_array_equal(ds["tg"].values.ravel(), expected.ravel())
 
-    cut_off.set()
+    cut_offs[0] = 1
+    asyncio.run(plugin.fetch_period("1996-03-02", bbox))
+    assert len(requested) == 3
+    cut_offs[0] = 2
     with pytest.raises(ValueError, match="cut off"):
         asyncio.run(plugin.fetch_period("1996-03-02", bbox))
     stall.set()
