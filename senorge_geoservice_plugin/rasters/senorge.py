@@ -42,9 +42,12 @@ DATA_START_YEAR = 1957
 _VARIABLES = ("tg", "rr")
 
 # THREDDS can stall mid-request without closing the connection. The netCDF library and pydap
-# apply no timeout to a data read, so a day's values are requested here with one; a stalled
-# read fails the period, and the next run resumes after the last committed batch.
+# apply no timeout to a data read, so a day's values are requested here with one.
 READ_TIMEOUT = httpx.Timeout(120.0, connect=30.0)
+# THREDDS now and then fails one request (no answer, a response cut off or without values), so
+# a failed day is read once more after this pause. If that fails too, the period fails, and the
+# next run resumes after the last committed batch.
+READ_RETRY_PAUSE = 30.0
 # The netCDF library honours this for opening a file (its structure and coordinates) only.
 netCDF4.rc_set("HTTP.TIMEOUT", "120")
 
@@ -140,9 +143,13 @@ class SeNorgePlugin(BaseDatasetPlugin):
         times = self._cache_ds["time"].values
         time_index = int(np.flatnonzero(times == source["time"].values[0])[0])
         url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
-        values = await asyncio.to_thread(
-            _read_day, self._client, url, self.variable, time_index, rows, columns
-        )
+        read = (_read_day, self._client, url, self.variable, time_index, rows, columns)
+        try:
+            values = await asyncio.to_thread(*read)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("seNorge %s failed (%s), reading it once more", day, exc)
+            await asyncio.sleep(READ_RETRY_PAUSE)
+            values = await asyncio.to_thread(*read)
         fill = self._cache_ds[self.variable].encoding.get("_FillValue")
         if fill is not None:
             values[values == np.float32(fill)] = np.nan
