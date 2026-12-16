@@ -74,39 +74,77 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
     assert len(heads) == 1
 
 
-def test_a_period_is_read_from_the_source_only_within_the_bbox(monkeypatch, tmp_path):
-    """THREDDS is asked for the extent, not every day of all Norway (CLIM-2103)."""
+def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeout(
+    monkeypatch, tmp_path
+):
+    """THREDDS is asked for the extent, not all Norway, and a stalled read fails (CLIM-2103)."""
     import asyncio
+    import re
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    import httpx
     import numpy as np
+    import pytest
     import xarray as xr
-    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
 
     from senorge_geoservice_plugin.rasters import senorge
 
-    # A coarse grid shaped like seNorge's (UTM 33, one chunk per day), larger than the bbox.
+    # A coarse grid shaped like seNorge's (UTM 33, one chunk per day), larger than the bbox,
+    # with seNorge's fill value in one cell.
     x = -100_000.0 + 10_000 * np.arange(60)
     y = 6_400_000.0 + 10_000 * np.arange(60)
-    time = np.array(["1996-03-01", "1996-03-02"], dtype="datetime64[ns]")
-    tg = (("time", "Y", "X"), np.ones((2, 60, 60), "float32"))
-    source = xr.Dataset({"tg": tg}, coords={"time": time, "Y": y, "X": x})
-    source.to_netcdf(tmp_path / "seNorge2018_1996.nc", encoding={"tg": {"chunksizes": (1, 60, 60)}})
-    monkeypatch.setattr(senorge, "THREDDS_BASE", str(tmp_path))
+    time_ = np.array(["1996-03-01", "1996-03-02"], dtype="datetime64[ns]")
+    raw = np.arange(2 * 60 * 60, dtype="float32").reshape(2, 60, 60)
+    raw[0, 30, 30] = np.float32(-999.99)
+    source = xr.Dataset({"tg": (("time", "Y", "X"), raw)}, coords={"time": time_, "Y": y, "X": x})
+    encoding = {"tg": {"chunksizes": (1, 60, 60), "_FillValue": np.float32(-999.99)}}
+    source.to_netcdf(tmp_path / "seNorge2018_1996.nc", encoding=encoding)
     monkeypatch.setattr(senorge, "_published", lambda url: True)
 
     requested = []
-    getitem = NetCDF4ArrayWrapper._getitem
+    stall = threading.Event()
 
-    def record(self, key):
-        if self.variable_name == "tg":
+    class Thredds(BaseHTTPRequestHandler):
+        """Answers a DAP2 request as THREDDS does: the DDS, a Data line, then XDR float32."""
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if stall.is_set():
+                time.sleep(5)
+                return
+            ranges = re.findall(r"%5B(\d+):1:(\d+)%5D", self.path)
+            key = tuple(slice(int(a), int(b) + 1) for a, b in ranges)
             requested.append(key)
-        return getitem(self, key)
+            values = raw[key]
+            body = b"Dataset {\n    Float32 tg;\n} seNorge;\nData:\n"
+            body += np.array([values.size] * 2, ">i4").tobytes() + values.astype(">f4").tobytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    monkeypatch.setattr(NetCDF4ArrayWrapper, "_getitem", record)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Thredds)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # The file is opened from disk; the day's values are read from the server.
+    monkeypatch.setattr(senorge, "THREDDS_BASE", str(tmp_path))
+    monkeypatch.setattr(senorge, "READ_TIMEOUT", httpx.Timeout(1.0))
     plugin = SeNorgePlugin(variable="tg")
-    ds = asyncio.run(plugin.fetch_period("1996-03-01", [5.14, 59.46, 10.95, 61.07]))
+    plugin._client.base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    bbox = [5.14, 59.46, 10.95, 61.07]
+    ds = asyncio.run(plugin.fetch_period("1996-03-01", bbox))
 
     assert 0 < ds.sizes["y"] * ds.sizes["x"] < 60 * 60
     [(days, rows, columns)] = requested
     shape = (days.stop - days.start, rows.stop - rows.start, columns.stop - columns.start)
     assert shape == (1, ds.sizes["y"], ds.sizes["x"])
+    expected = np.where(raw[0] == np.float32(-999.99), np.nan, raw[0])[rows, columns]
+    np.testing.assert_array_equal(ds["tg"].values.ravel(), expected.ravel())
+
+    stall.set()
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(plugin.fetch_period("1996-03-02", bbox))
+    server.shutdown()

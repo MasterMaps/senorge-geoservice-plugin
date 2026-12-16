@@ -7,12 +7,10 @@ Source: https://thredds.met.no/thredds/catalog/senorge/seNorge_2018/Archive/
 Coverage: Norway only, daily from 1957-01-01.
 Native resolution: 1 km x 1 km on UTM33 grid (EPSG:32633).
 
-THREDDS serves annual NetCDF files over OPeNDAP.  The full Norway grid is
-always returned — no bbox subsetting at the source.  One plugin period is one
+THREDDS serves annual NetCDF files over OPeNDAP.  One plugin period is one
 calendar day; the annual file is opened once per year and cached on the plugin
-instance so that fetching 365 consecutive days causes only one OPeNDAP
-connection per year.  Timestamps are at 06:00 UTC (seNorge convention for
-meteorological days).
+instance, and each day's values are then requested for the bbox only.
+Timestamps are at 06:00 UTC (seNorge convention for meteorological days).
 
 The source uses uppercase X/Y dims, a ``time`` dim, and 2D auxiliary
 longitude/latitude coordinates; ``normalize_period`` handles all of that —
@@ -28,6 +26,7 @@ from datetime import date
 from typing import Any
 
 import httpx
+import netCDF4
 import numpy as np
 import xarray as xr
 
@@ -41,6 +40,13 @@ THREDDS_BASE = "https://thredds.met.no/thredds/dodsC/senorge/seNorge_2018/Archiv
 DATA_START_YEAR = 1957
 
 _VARIABLES = ("tg", "rr")
+
+# THREDDS can stall mid-request without closing the connection. The netCDF library and pydap
+# apply no timeout to a data read, so a day's values are requested here with one; a stalled
+# read fails the period, and the next run resumes after the last committed batch.
+READ_TIMEOUT = httpx.Timeout(120.0, connect=30.0)
+# The netCDF library honours this for opening a file (its structure and coordinates) only.
+netCDF4.rc_set("HTTP.TIMEOUT", "120")
 
 
 class SeNorgePlugin(BaseDatasetPlugin):
@@ -71,6 +77,8 @@ class SeNorgePlugin(BaseDatasetPlugin):
         self.variable = variable
         self._cache_year: int | None = None
         self._cache_ds: xr.Dataset | None = None
+        # One connection for every day's read, as the netCDF library keeps one.
+        self._client = httpx.Client(timeout=READ_TIMEOUT, follow_redirects=True)
 
     async def periods(self, start: str, end: str) -> list[str]:
         """Return daily period IDs within seNorge availability (1957-01-01 .. latest published).
@@ -117,17 +125,62 @@ class SeNorgePlugin(BaseDatasetPlugin):
             # The netCDF library reports THREDDS down as a bare I/O error; this says so first.
             if not _published(url):
                 raise FileNotFoundError(f"seNorge has no file for {year} at {url}")
-            # Without dask chunks, the clip to bbox reaches the OPeNDAP request, so only the
-            # extent is sent. With them, every day of all Norway would be (1550 x 1195 cells).
+            # Without dask chunks: the values are requested by _read_day, for the bbox only.
             self._cache_ds = xr.open_dataset(url, engine="netcdf4")
             self._cache_year = year
         assert self._cache_ds is not None
 
         day = period_id[:10]
         logger.info("Fetching seNorge %s", day)
-        ds = self._cache_ds[[self.variable]].sel(time=slice(day, day)).rio.write_crs(self.crs)
-        return normalize_period(ds, variable=self.variable, bbox=bbox).load()
+        source = self._cache_ds[[self.variable]].sel(time=slice(day, day)).rio.write_crs(self.crs)
+        # The clip, run without loading, names the rows and columns to request.
+        clipped = normalize_period(source, variable=self.variable, bbox=bbox)
+        rows = _positions(source["Y"].values, clipped["y"].values)
+        columns = _positions(source["X"].values, clipped["x"].values)
+        times = self._cache_ds["time"].values
+        time_index = int(np.flatnonzero(times == source["time"].values[0])[0])
+        url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
+        values = await asyncio.to_thread(
+            _read_day, self._client, url, self.variable, time_index, rows, columns
+        )
+        fill = self._cache_ds[self.variable].encoding.get("_FillValue")
+        if fill is not None:
+            values[values == np.float32(fill)] = np.nan
+        part = source.isel(Y=rows, X=columns)
+        part[self.variable] = part[self.variable].copy(data=values)
+        return normalize_period(part, variable=self.variable, bbox=bbox).load()
 
+
+def _positions(source: np.ndarray, kept: np.ndarray) -> slice:
+    """The slice of ``source`` coordinates that holds every value in ``kept``."""
+    found = np.flatnonzero(np.isin(source, kept))
+    return slice(int(found.min()), int(found.max()) + 1)
+
+
+def _read_day(
+    client: httpx.Client, url: str, variable: str, time_index: int, rows: slice, columns: slice
+) -> np.ndarray:
+    """One day's float32 values for ``rows`` x ``columns``, from a DAP2 request with a timeout.
+
+    The response is the request's DDS, a ``Data:`` line, and the array in XDR: its length
+    twice as big-endian int32, then the values as big-endian float32.
+    """
+    constraint = (
+        f"{variable}.{variable}[{time_index}:1:{time_index}]"
+        f"[{rows.start}:1:{rows.stop - 1}][{columns.start}:1:{columns.stop - 1}]"
+    )
+    # THREDDS answers 400 to unencoded brackets in a query.
+    query = constraint.replace("[", "%5B").replace("]", "%5D")
+    response = client.get(f"{url}.dods?{query}")
+    response.raise_for_status()
+    header, separator, data = response.content.partition(b"\nData:\n")
+    if not separator or b"Float32" not in header:
+        raise ValueError(f"Unexpected OPeNDAP response for {variable} from {url}: {header[:200]!r}")
+    shape = (1, rows.stop - rows.start, columns.stop - columns.start)
+    count = int.from_bytes(data[:4], "big")
+    if count != shape[0] * shape[1] * shape[2]:
+        raise ValueError(f"OPeNDAP returned {count} values for {variable}, expected {shape}")
+    return np.frombuffer(data, dtype=">f4", count=count, offset=8).astype(np.float32).reshape(shape)
 
 def _published(url: str) -> bool:
     """Whether THREDDS serves the OPeNDAP file at ``url``: False for a 404, raised for any other failure."""
