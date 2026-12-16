@@ -159,3 +159,46 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     with pytest.raises(httpx.ReadTimeout):
         asyncio.run(plugin.fetch_period("1996-03-02", bbox))
     server.shutdown()
+
+
+def test_kss_elevation_is_read_for_the_bbox_on_senorges_coordinates(monkeypatch, tmp_path):
+    """The elevation grid is clipped to the bbox, with sea empty and seNorge's float coordinates."""
+    import threading
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    import numpy as np
+    import xarray as xr
+
+    from senorge_geoservice_plugin.rasters import kss
+
+    res = importlib.resources.files("senorge_geoservice_plugin") / "rasters" / "kss.yaml"
+    [template] = yaml.safe_load(res.read_text(encoding="utf-8"))
+    plugin = "senorge_geoservice_plugin.rasters.kss.KssElevationPlugin"
+    assert template["ingestion"]["plugin"] == plugin
+
+    # A coarse grid shaped like NVE's file: int32 Xc/Yc, north first, 1e20 over the sea.
+    x = (-100_000 + 10_000 * np.arange(60)).astype("int32")
+    y = (7_000_000 - 10_000 * np.arange(60)).astype("int32")
+    orog = np.full((60, 60), 500.0, dtype="float32")
+    orog[:, :5] = 1e20
+    source = xr.Dataset({"orog": (("Yc", "Xc"), orog)}, coords={"Yc": y, "Xc": x})
+    source["orog"].attrs = {"units": "m", "grid_mapping": "projection_utm"}
+    source["projection_utm"] = xr.DataArray(0)
+    source.to_netcdf(tmp_path / "norway_1km_orography.nc", encoding={"orog": {"_FillValue": 1e20}})
+
+    def handler(*args, **kwargs):
+        return SimpleHTTPRequestHandler(*args, directory=str(tmp_path), **kwargs)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    monkeypatch.setattr(kss, "ELEVATION_URL", f"http://127.0.0.1:{port}/norway_1km_orography.nc")
+    ds = kss.KssElevationPlugin().fetch([4.0, 61.0, 8.0, 63.0])
+    server.shutdown()
+
+    assert 0 < ds.sizes["y"] * ds.sizes["x"] < 60 * 60
+    assert ds.x.dtype == ds.y.dtype == np.float64
+    assert set(np.asarray(ds.x.values)) <= set(x.astype("float64"))
+    assert ds.rio.crs.to_epsg() == 32633
+    values = ds["elevation"].values
+    assert np.isnan(values).any() and set(np.unique(values[~np.isnan(values)])) == {500.0}

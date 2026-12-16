@@ -2,7 +2,9 @@
 
 An installable [Open Geo Service](https://github.com/dhis2/open-geo-service) plugin that
 provides **seNorge 2018** daily climate data for Norway: mean temperature (`tg`) and precipitation (`rr`),
-1 km × 1 km on the UTM33 grid (`EPSG:32633`), daily from 1957.
+1 km × 1 km on the UTM33 grid (`EPSG:32633`), daily from 1957. It also provides the terrain elevation
+on the same grid from Klima i Norge 2025, to mask seNorge to the height bands of the Norwegian
+Centre for Climate Services' kommune profiles.
 
 Data is downloaded from the Norwegian Meteorological Institute's THREDDS OPeNDAP service.
 
@@ -17,6 +19,7 @@ It is the reference implementation for Open Geo Service's installable-plugin mec
 | `senorge_precipitation_daily` | source (`rr`, `mm/d`) | downloaded by `SeNorgePlugin` |
 | `senorge_temperature_daily_normal_1991_2020` | derived (static) | day-of-year normal via the `climate_normal` workflow |
 | `senorge_temperature_daily_anomaly_1991_2020` | derived (static) | daily anomaly via the `climate_anomaly` workflow |
+| `kss_elevation_static` | source (static, `m`) | terrain elevation on the seNorge grid (NVE, CC BY 4.0), downloaded by `KssElevationPlugin` |
 
 ## Install
 
@@ -61,6 +64,8 @@ senorge_geoservice_plugin/
   rasters/
     senorge.py          # SeNorgePlugin (BaseDatasetPlugin)
     senorge.yaml        # dataset templates
+    kss.py              # KssElevationPlugin: elevation on the seNorge grid
+    kss.yaml            # its dataset template
   # processes/          # optional: @process-decorated callables
   # workflows/          # optional: openEO UDP JSON graphs
 ```

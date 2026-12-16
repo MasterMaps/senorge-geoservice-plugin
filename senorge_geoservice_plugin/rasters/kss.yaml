@@ -1,0 +1,31 @@
+# Elevation on the seNorge grid, from Klima i Norge 2025. Klimaservicesenteret averages each
+# figure in a kommune's climate profile over a 300 m height band of this grid, so it is the mask
+# for comparing seNorge with those profiles.
+
+- id: kss_elevation_static
+  name: Terrain elevation on the seNorge grid (Klima i Norge 2025)
+  short_name: Elevation
+  variable: elevation
+  description: Terrain elevation in metres above sea level for Norway on seNorge's 1 km grid (UTM 33), from NVE for Klima i Norge 2025. A terrain model, so it gives ground level, not the top of trees or buildings. It shares seNorge's grid cell for cell.
+  sync:
+    kind: static
+  extents:
+    spatial:
+      bbox: [4.5, 57.9, 31.1, 71.2]
+  ingestion:
+    plugin: senorge_geoservice_plugin.rasters.kss.KssElevationPlugin
+  source_crs: EPSG:32633
+  standard_name: surface_altitude
+  units: m
+  resolution: 1 km x 1 km
+  source: Klima i Norge 2025 (NVE)
+  source_url: https://thredds.met.no/thredds/catalog/KSS/Klima_i_Norge/utgave2025/OtherReferenceData/GeoInfo/catalog.html
+  license: CC-BY-4.0
+  providers:
+    - name: Norwegian Water Resources and Energy Directorate (NVE)
+      url: https://www.nve.no/
+    - name: Norwegian Centre for Climate Services (KSS)
+      url: https://klimaservicesenter.no/
+  display:
+    colormap: ["#1a7a3c", "#8fbf5a", "#f2e6a0", "#b08a5a", "#7a5a48", "#ffffff"]
+    range: [min, max]
