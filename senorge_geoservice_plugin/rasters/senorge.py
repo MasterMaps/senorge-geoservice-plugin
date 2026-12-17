@@ -1,10 +1,13 @@
-"""SeNorge 2018 daily climate data — BaseDatasetPlugin.
+"""SeNorge daily climate and snow data — BaseDatasetPlugin.
 
-Downloads gridded daily temperature (tg) and precipitation (rr) from the
-Norwegian Meteorological Institute's THREDDS OPeNDAP service.
+Downloads gridded daily temperature (tg, tn, tx) and precipitation (rr) of seNorge 2018, and
+snow depth and snow water equivalent of seNorge's snow model, from the Norwegian
+Meteorological Institute's THREDDS OPeNDAP service.
 
-Source: https://thredds.met.no/thredds/catalog/senorge/seNorge_2018/Archive/
-Coverage: Norway only, daily from 1957-01-01.
+Sources: https://thredds.met.no/thredds/catalog/senorge/seNorge_2018/Archive/ (one file a year
+with every variable) and https://thredds.met.no/thredds/catalog/senorge/seNorge_snow/ (a folder
+per variable, one file a year), on the same 1 km cells.
+Coverage: Norway only, daily from 1957-01-01 (snow from 1958).
 Native resolution: 1 km x 1 km on UTM33 grid (EPSG:32633).
 
 THREDDS serves annual NetCDF files over OPeNDAP.  One plugin period is one
@@ -14,10 +17,11 @@ day asked for to the end of its month or of the requested range, in one request,
 and the following days are taken from it. MET Norway asks for fewer, larger
 requests to its THREDDS server, and a backfill of decades would otherwise send one
 request per day.
-Timestamps are at 06:00 UTC (seNorge convention for meteorological days).
+Timestamps are at 06:00 UTC (seNorge convention for meteorological days), midnight for snow.
 
-The source uses uppercase X/Y dims, a ``time`` dim, and 2D auxiliary
-longitude/latitude coordinates; ``normalize_period`` handles all of that —
+The sources use X/Y dims (lowercase for snow, whose rows also run south to north), a
+``time`` dim, and 2D auxiliary longitude/latitude coordinates; ``normalize_period`` handles
+all of that —
 dropping the 2D helpers, renaming to the canonical x/y/t, and reprojecting the
 WGS84 bbox onto the UTM33 grid for the spatial clip.
 """
@@ -27,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import date
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 import netCDF4
@@ -38,12 +42,27 @@ from open_geo_service.streaming import BaseDatasetPlugin, daily_period_ids, norm
 
 logger = logging.getLogger(__name__)
 
-THREDDS_BASE = "https://thredds.met.no/thredds/dodsC/senorge/seNorge_2018/Archive"
+THREDDS_BASE = "https://thredds.met.no/thredds/dodsC/senorge"
 
 # SeNorge data starts in 1957; earlier years do not exist.
 DATA_START_YEAR = 1957
 
-_VARIABLES = ("tg", "tn", "tx", "rr")
+
+class _Source(NamedTuple):
+    """Where a variable's yearly files are, below THREDDS_BASE, and how they name it and their dims."""
+
+    path: str  # with {year}
+    name: str
+    y: str
+    x: str
+
+
+_ARCHIVE = "seNorge_2018/Archive/seNorge2018_{year}.nc"
+_VARIABLES = {
+    **{variable: _Source(_ARCHIVE, variable, "Y", "X") for variable in ("tg", "tn", "tx", "rr")},
+    "snow_depth": _Source("seNorge_snow/sd/sd_{year}.nc", "snow_depth", "y", "x"),
+    "snow_water_equivalent": _Source("seNorge_snow/swe/swe_{year}.nc", "snow_water_equivalent", "y", "x"),
+}
 
 # THREDDS can stall mid-request without closing the connection. The netCDF library and pydap
 # apply no timeout to a data read, so a day's values are requested here with one.
@@ -57,7 +76,7 @@ netCDF4.rc_set("HTTP.TIMEOUT", "120")
 
 
 class SeNorgePlugin(BaseDatasetPlugin):
-    """BaseDatasetPlugin for seNorge 2018 daily temperature and precipitation.
+    """BaseDatasetPlugin for seNorge daily temperature, precipitation and snow.
 
     Each period is one calendar day (YYYY-MM-DD).  The annual NetCDF file for
     a given year is opened once and cached on the instance, and its values are read a
@@ -71,7 +90,8 @@ class SeNorgePlugin(BaseDatasetPlugin):
 
     Args:
         variable: seNorge variable name — 'tg', 'tn' or 'tx' (the day's mean, lowest
-            and highest temperature, °C) or 'rr' (daily precipitation, mm).
+            and highest temperature, °C), 'rr' (daily precipitation, mm), 'snow_depth' (cm)
+            or 'snow_water_equivalent' (mm).
     """
 
     max_concurrency = 1
@@ -82,6 +102,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
         if variable not in _VARIABLES:
             raise ValueError(f"variable must be one of {', '.join(_VARIABLES)}, got {variable!r}")
         self.variable = variable
+        self._source = _VARIABLES[variable]
         self._cache_year: int | None = None
         self._cache_ds: xr.Dataset | None = None
         # The last day of the range asked for, so a read stops there rather than at the month's end.
@@ -91,6 +112,10 @@ class SeNorgePlugin(BaseDatasetPlugin):
         self._block: tuple[int, slice, slice, int, np.ndarray] | None = None
         # One connection for every day's read, as the netCDF library keeps one.
         self._client = httpx.Client(timeout=READ_TIMEOUT, follow_redirects=True)
+
+    def _url(self, year: int) -> str:
+        """The OPeNDAP address of the variable's file for ``year``."""
+        return f"{THREDDS_BASE}/{self._source.path.format(year=year)}"
 
     async def periods(self, start: str, end: str) -> list[str]:
         """Return daily period IDs within seNorge availability (1957-01-01 .. latest published).
@@ -116,7 +141,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
         1957: Open Geo Service tells the caller the source could not be reached.
         """
         for year in range(date.today().year, DATA_START_YEAR - 1, -1):
-            url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
+            url = self._url(year)
             if not _published(url):
                 continue
             ds = xr.open_dataset(url, engine="netcdf4")
@@ -133,7 +158,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
 
         year = int(period_id[:4])
         if self._cache_year != year:
-            url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
+            url = self._url(year)
             logger.info("Opening seNorge annual file for %d: %s", year, url)
             # The netCDF library reports THREDDS down as a bare I/O error; this says so first.
             if not _published(url):
@@ -148,8 +173,8 @@ class SeNorgePlugin(BaseDatasetPlugin):
         source = self._cache_ds[[self.variable]].sel(time=slice(day, day)).rio.write_crs(self.crs)
         # The clip, run without loading, names the rows and columns to request.
         clipped = normalize_period(source, variable=self.variable, bbox=bbox)
-        rows = _positions(source["Y"].values, clipped["y"].values)
-        columns = _positions(source["X"].values, clipped["x"].values)
+        rows = _positions(source[self._source.y].values, clipped["y"].values)
+        columns = _positions(source[self._source.x].values, clipped["x"].values)
         times = self._cache_ds["time"].values
         time_index = int(np.flatnonzero(times == source["time"].values[0])[0])
         block = self._block
@@ -161,7 +186,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
         fill = self._cache_ds[self.variable].encoding.get("_FillValue")
         if fill is not None:
             values[values == np.float32(fill)] = np.nan
-        part = source.isel(Y=rows, X=columns)
+        part = source.isel({self._source.y: rows, self._source.x: columns})
         part[self.variable] = part[self.variable].copy(data=values)
         return normalize_period(part, variable=self.variable, bbox=bbox).load()
 
@@ -173,9 +198,9 @@ class SeNorgePlugin(BaseDatasetPlugin):
             # By day: seNorge's days are stamped 06:00, after the midnight of a bare date.
             days = times.astype("datetime64[D]")
             last = min(last, max(first, int(np.searchsorted(days, np.datetime64(self._until, "D"), side="right")) - 1))
-        url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
+        url = self._url(year)
         logger.info("Reading seNorge %s, %d days", str(times[first])[:10], last - first + 1)
-        read = (_read_days, self._client, url, self.variable, slice(first, last + 1), rows, columns)
+        read = (_read_days, self._client, url, self._source.name, slice(first, last + 1), rows, columns)
         try:
             return await asyncio.to_thread(*read)
         except (httpx.HTTPError, ValueError) as exc:

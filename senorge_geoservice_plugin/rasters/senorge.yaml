@@ -1,4 +1,4 @@
-# seNorge 2018 datasets.
+# seNorge 2018 datasets, and snow from seNorge's snow model.
 #
 # Source datasets are downloaded by SeNorgePlugin (in this folder). The derived
 # products (day-of-year normal, daily anomaly) are static outputs of Open Geo Service built-in
@@ -148,6 +148,75 @@
     colormap: blues
     range: [0.0, 50.0]
     nodata: -9999.0
+
+# Snow from seNorge's snow model (seNorge_snow), driven by the seNorge 2018 temperature and
+# precipitation: one folder per variable on THREDDS, on the same 1 km cells. Each day is the
+# state of the snowpack, not a total.
+- id: senorge_snow_depth_daily
+  name: Daily snow depth (seNorge snow model)
+  short_name: Snow depth
+  standard_name: surface_snow_thickness
+  variable: snow_depth
+  period_type: daily
+  sync:
+    kind: temporal
+    execution: append
+  extents:
+    spatial:
+      bbox: [4.5, 57.9, 31.1, 71.2]
+    temporal:
+      begin: "1958-01-01"
+      resolution: P1D
+  ingestion:
+    plugin: senorge_geoservice_plugin.rasters.senorge.SeNorgePlugin
+    params:
+      variable: snow_depth
+  source_crs: EPSG:32633
+  units: cm
+  resolution: 1 km x 1 km
+  source: seNorge snow model
+  source_url: https://thredds.met.no/thredds/catalog/senorge/seNorge_snow/sd/catalog.html
+  # MET Norway licenses seNorge under NLOD or CC BY 4.0, at the user's preference, crediting
+  # "MET Norway" as the source. CC BY 4.0 is declared because it has an SPDX identifier.
+  license: CC-BY-4.0
+  providers:
+    - name: MET Norway
+      url: https://www.met.no/
+  display:
+    colormap: blues
+    range: [0.0, 300.0]
+
+- id: senorge_snow_water_equivalent_daily
+  name: Daily snow water equivalent (seNorge snow model)
+  short_name: Snow water equivalent
+  standard_name: surface_snow_amount
+  variable: snow_water_equivalent
+  period_type: daily
+  sync:
+    kind: temporal
+    execution: append
+  extents:
+    spatial:
+      bbox: [4.5, 57.9, 31.1, 71.2]
+    temporal:
+      begin: "1958-01-01"
+      resolution: P1D
+  ingestion:
+    plugin: senorge_geoservice_plugin.rasters.senorge.SeNorgePlugin
+    params:
+      variable: snow_water_equivalent
+  source_crs: EPSG:32633
+  units: mm
+  resolution: 1 km x 1 km
+  source: seNorge snow model
+  source_url: https://thredds.met.no/thredds/catalog/senorge/seNorge_snow/swe/catalog.html
+  license: CC-BY-4.0
+  providers:
+    - name: MET Norway
+      url: https://www.met.no/
+  display:
+    colormap: blues
+    range: [0.0, 1000.0]
 
 # Day-of-year temperature normal (1991–2020) produced from the ingested
 # senorge_temperature_daily store by the `climate_normal` openEO workflow. Static
