@@ -39,7 +39,7 @@ THREDDS_BASE = "https://thredds.met.no/thredds/dodsC/senorge/seNorge_2018/Archiv
 # SeNorge data starts in 1957; earlier years do not exist.
 DATA_START_YEAR = 1957
 
-_VARIABLES = ("tg", "rr")
+_VARIABLES = ("tg", "tn", "tx", "rr")
 
 # THREDDS can stall mid-request without closing the connection. The netCDF library and pydap
 # apply no timeout to a data read, so a day's values are requested here with one.
@@ -66,8 +66,8 @@ class SeNorgePlugin(BaseDatasetPlugin):
     reprojection in ``normalize_period``.
 
     Args:
-        variable: seNorge variable name — 'tg' (daily mean temperature, °C)
-            or 'rr' (daily precipitation, mm).
+        variable: seNorge variable name — 'tg', 'tn' or 'tx' (the day's mean, lowest
+            and highest temperature, °C) or 'rr' (daily precipitation, mm).
     """
 
     max_concurrency = 1
@@ -76,7 +76,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
 
     def __init__(self, variable: str, **_: Any) -> None:
         if variable not in _VARIABLES:
-            raise ValueError(f"variable must be 'tg' or 'rr', got {variable!r}")
+            raise ValueError(f"variable must be one of {', '.join(_VARIABLES)}, got {variable!r}")
         self.variable = variable
         self._cache_year: int | None = None
         self._cache_ds: xr.Dataset | None = None
