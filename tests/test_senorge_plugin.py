@@ -20,6 +20,8 @@ def test_templates_parse():
         "senorge_temperature_daily_min",
         "senorge_temperature_daily_max",
         "senorge_precipitation_daily",
+        "senorge_snow_depth_daily",
+        "senorge_snow_water_equivalent_daily",
         "senorge_temperature_daily_normal_1991_2020",
         "senorge_temperature_daily_anomaly_1991_2020",
     }
@@ -80,7 +82,10 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
 def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeout(
     monkeypatch, tmp_path
 ):
-    """THREDDS is asked for the extent only, a month at a time; a failed read is tried once more (CLIM-2103)."""
+    """THREDDS is asked for the extent only, a month at a time; a failed read is tried once more (CLIM-2103).
+
+    Snow comes from its own file per variable, with lowercase dims and its rows south to north.
+    """
     import asyncio
     import re
     import threading
@@ -104,10 +109,17 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     raw[0, 30, 30] = np.float32(-999.99)
     source = xr.Dataset({"tg": (("time", "Y", "X"), raw)}, coords={"time": time_, "Y": y, "X": x})
     encoding = {"tg": {"chunksizes": (1, 60, 60), "_FillValue": np.float32(-999.99)}}
-    source.to_netcdf(tmp_path / "seNorge2018_1996.nc", encoding=encoding)
+    (tmp_path / "seNorge_2018" / "Archive").mkdir(parents=True)
+    source.to_netcdf(tmp_path / "seNorge_2018" / "Archive" / "seNorge2018_1996.nc", encoding=encoding)
+    snow = (raw[:, ::-1] / 100).astype("float32")  # rows south to north
+    (tmp_path / "seNorge_snow" / "sd").mkdir(parents=True)
+    xr.Dataset({"snow_depth": (("time", "y", "x"), snow)}, coords={"time": time_, "y": y[::-1], "x": x}).to_netcdf(
+        tmp_path / "seNorge_snow" / "sd" / "sd_1996.nc"
+    )
     monkeypatch.setattr(senorge, "_published", lambda url: True)
 
     requested = []
+    requested_paths = []
     stall = threading.Event()
     cut_offs = [0]  # how many of the next responses to cut off
 
@@ -124,7 +136,8 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
             ranges = re.findall(r"%5B(\d+):1:(\d+)%5D", self.path)
             key = tuple(slice(int(a), int(b) + 1) for a, b in ranges)
             requested.append(key)
-            values = raw[key]
+            requested_paths.append(self.path)
+            values = (snow if "/sd_" in self.path else raw)[key]
             body = b"Dataset {\n    Float32 tg;\n} seNorge;\nData:\n"
             body += np.array([values.size] * 2, ">i4").tobytes() + values.astype(">f4").tobytes()
             if cut_offs[0]:
@@ -143,8 +156,8 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     monkeypatch.setattr(senorge, "READ_RETRY_PAUSE", 0)
     port = server.server_address[1]
 
-    def plugin(until=None):
-        new = SeNorgePlugin(variable="tg")
+    def plugin(until=None, variable="tg"):
+        new = SeNorgePlugin(variable=variable)
         new._client.base_url = f"http://127.0.0.1:{port}"
         new._until = until  # as periods() sets it
         return new
@@ -167,9 +180,16 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     asyncio.run(plugin(until="1996-03-01").fetch_period("1996-03-01", bbox))
     assert requested[-1][0] == slice(0, 1)
 
+    depth = asyncio.run(plugin(variable="snow_depth").fetch_period("1996-03-01", bbox))
+    # The same cells, compared by their coordinates (the store orders the rows), where tg has a value.
+    got = depth["snow_depth"].sortby("y").values.squeeze()
+    want = ds["tg"].sortby("y").values.squeeze() / 100
+    np.testing.assert_allclose(got[~np.isnan(want)], want[~np.isnan(want)], rtol=1e-6)
+    assert "/sd_1996.nc.dods" in requested_paths[-1]
+
     cut_offs[0] = 1
     asyncio.run(plugin().fetch_period("1996-03-02", bbox))
-    assert len(requested) == 4
+    assert len(requested) == 5
     cut_offs[0] = 2
     with pytest.raises(ValueError, match="cut off"):
         asyncio.run(plugin().fetch_period("1996-03-02", bbox))
