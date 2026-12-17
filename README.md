@@ -1,7 +1,7 @@
 # Open Geo Service — seNorge plugin
 
 An installable [Open Geo Service](https://github.com/dhis2/open-geo-service) plugin that
-provides **seNorge 2018** daily climate data for Norway: mean temperature (`tg`) and precipitation (`rr`),
+provides **seNorge 2018** daily climate data for Norway: mean, minimum and maximum temperature (`tg`, `tn`, `tx`) and precipitation (`rr`),
 1 km × 1 km on the UTM33 grid (`EPSG:32633`), daily from 1957. It also provides the terrain elevation
 on the same grid from Klima i Norge 2025, to mask seNorge to the height bands of the Norwegian
 Centre for Climate Services' kommune profiles.
@@ -16,6 +16,8 @@ It is the reference implementation for Open Geo Service's installable-plugin mec
 | id | kind | notes |
 | --- | --- | --- |
 | `senorge_temperature_daily` | source (`tg`, `degC`) | downloaded by `SeNorgePlugin` |
+| `senorge_temperature_daily_min` | source (`tn`, `degC`) | downloaded by `SeNorgePlugin` |
+| `senorge_temperature_daily_max` | source (`tx`, `degC`) | downloaded by `SeNorgePlugin` |
 | `senorge_precipitation_daily` | source (`rr`, `mm/d`) | downloaded by `SeNorgePlugin` |
 | `senorge_temperature_daily_normal_1991_2020` | derived (static) | day-of-year normal via the `climate_normal` workflow |
 | `senorge_temperature_daily_anomaly_1991_2020` | derived (static) | daily anomaly via the `climate_anomaly` workflow |
