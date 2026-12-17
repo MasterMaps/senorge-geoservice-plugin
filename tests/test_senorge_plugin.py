@@ -80,7 +80,7 @@ def test_periods_stop_at_the_newest_published_year_and_raise_when_thredds_is_dow
 def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeout(
     monkeypatch, tmp_path
 ):
-    """THREDDS is asked for the extent only; a failed read is tried once more (CLIM-2103)."""
+    """THREDDS is asked for the extent only, a month at a time; a failed read is tried once more (CLIM-2103)."""
     import asyncio
     import re
     import threading
@@ -98,7 +98,8 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     # with seNorge's fill value in one cell.
     x = -100_000.0 + 10_000 * np.arange(60)
     y = 6_400_000.0 + 10_000 * np.arange(60)
-    time_ = np.array(["1996-03-01", "1996-03-02"], dtype="datetime64[ns]")
+    # Stamped 06:00, as seNorge's days are.
+    time_ = np.array(["1996-03-01T06:00", "1996-03-02T06:00"], dtype="datetime64[ns]")
     raw = np.arange(2 * 60 * 60, dtype="float32").reshape(2, 60, 60)
     raw[0, 30, 30] = np.float32(-999.99)
     source = xr.Dataset({"tg": (("time", "Y", "X"), raw)}, coords={"time": time_, "Y": y, "X": x})
@@ -140,27 +141,41 @@ def test_a_period_is_read_from_the_source_only_within_the_bbox_with_a_read_timeo
     monkeypatch.setattr(senorge, "THREDDS_BASE", str(tmp_path))
     monkeypatch.setattr(senorge, "READ_TIMEOUT", httpx.Timeout(1.0))
     monkeypatch.setattr(senorge, "READ_RETRY_PAUSE", 0)
-    plugin = SeNorgePlugin(variable="tg")
-    plugin._client.base_url = f"http://127.0.0.1:{server.server_address[1]}"
-    bbox = [5.14, 59.46, 10.95, 61.07]
-    ds = asyncio.run(plugin.fetch_period("1996-03-01", bbox))
+    port = server.server_address[1]
 
+    def plugin(until=None):
+        new = SeNorgePlugin(variable="tg")
+        new._client.base_url = f"http://127.0.0.1:{port}"
+        new._until = until  # as periods() sets it
+        return new
+
+    bbox = [5.14, 59.46, 10.95, 61.07]
+    reader = plugin(until="1996-03-02")
+    ds = asyncio.run(reader.fetch_period("1996-03-01", bbox))
+
+    # The month's days to the range's end in one request, the next day taken from it.
     assert 0 < ds.sizes["y"] * ds.sizes["x"] < 60 * 60
     [(days, rows, columns)] = requested
     shape = (days.stop - days.start, rows.stop - rows.start, columns.stop - columns.start)
-    assert shape == (1, ds.sizes["y"], ds.sizes["x"])
+    assert shape == (2, ds.sizes["y"], ds.sizes["x"])
     expected = np.where(raw[0] == np.float32(-999.99), np.nan, raw[0])[rows, columns]
     np.testing.assert_array_equal(ds["tg"].values.ravel(), expected.ravel())
+    second = asyncio.run(reader.fetch_period("1996-03-02", bbox))
+    assert len(requested) == 1
+    np.testing.assert_array_equal(second["tg"].values.ravel(), raw[1][rows, columns].ravel())
+    # A range that ends sooner is read to its end only.
+    asyncio.run(plugin(until="1996-03-01").fetch_period("1996-03-01", bbox))
+    assert requested[-1][0] == slice(0, 1)
 
     cut_offs[0] = 1
-    asyncio.run(plugin.fetch_period("1996-03-02", bbox))
-    assert len(requested) == 3
+    asyncio.run(plugin().fetch_period("1996-03-02", bbox))
+    assert len(requested) == 4
     cut_offs[0] = 2
     with pytest.raises(ValueError, match="cut off"):
-        asyncio.run(plugin.fetch_period("1996-03-02", bbox))
+        asyncio.run(plugin().fetch_period("1996-03-02", bbox))
     stall.set()
     with pytest.raises(httpx.ReadTimeout):
-        asyncio.run(plugin.fetch_period("1996-03-02", bbox))
+        asyncio.run(plugin().fetch_period("1996-03-02", bbox))
     server.shutdown()
 
 

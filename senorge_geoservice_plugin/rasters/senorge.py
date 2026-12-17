@@ -9,7 +9,11 @@ Native resolution: 1 km x 1 km on UTM33 grid (EPSG:32633).
 
 THREDDS serves annual NetCDF files over OPeNDAP.  One plugin period is one
 calendar day; the annual file is opened once per year and cached on the plugin
-instance, and each day's values are then requested for the bbox only.
+instance. Values are requested for the bbox only, a month at a time: from the
+day asked for to the end of its month or of the requested range, in one request,
+and the following days are taken from it. MET Norway asks for fewer, larger
+requests to its THREDDS server, and a backfill of decades would otherwise send one
+request per day.
 Timestamps are at 06:00 UTC (seNorge convention for meteorological days).
 
 The source uses uppercase X/Y dims, a ``time`` dim, and 2D auxiliary
@@ -45,7 +49,7 @@ _VARIABLES = ("tg", "tn", "tx", "rr")
 # apply no timeout to a data read, so a day's values are requested here with one.
 READ_TIMEOUT = httpx.Timeout(120.0, connect=30.0)
 # THREDDS now and then fails one request (no answer, a response cut off or without values), so
-# a failed day is read once more after this pause. If that fails too, the period fails, and the
+# a failed read is tried once more after this pause. If that fails too, the period fails, and the
 # next run resumes after the last committed batch.
 READ_RETRY_PAUSE = 30.0
 # The netCDF library honours this for opening a file (its structure and coordinates) only.
@@ -56,8 +60,8 @@ class SeNorgePlugin(BaseDatasetPlugin):
     """BaseDatasetPlugin for seNorge 2018 daily temperature and precipitation.
 
     Each period is one calendar day (YYYY-MM-DD).  The annual NetCDF file for
-    a given year is opened once and cached on the instance so that fetching a
-    full year causes only a single OPeNDAP connection.
+    a given year is opened once and cached on the instance, and its values are read a
+    month at a time (see the module docstring).
 
     No ``probe`` is declared: the orchestrator infers the grid (shape, dtype,
     and nodata from the source ``_FillValue``) from the first fetched period.
@@ -80,6 +84,11 @@ class SeNorgePlugin(BaseDatasetPlugin):
         self.variable = variable
         self._cache_year: int | None = None
         self._cache_ds: xr.Dataset | None = None
+        # The last day of the range asked for, so a read stops there rather than at the month's end.
+        self._until: str | None = None
+        # The days read last: the year, the area's rows and columns, the time index of the
+        # first day, and their values.
+        self._block: tuple[int, slice, slice, int, np.ndarray] | None = None
         # One connection for every day's read, as the netCDF library keeps one.
         self._client = httpx.Client(timeout=READ_TIMEOUT, follow_redirects=True)
 
@@ -91,6 +100,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
         ``fetch_period`` open absent timesteps and either error or stall mid-ingest.
         """
         clamped_start = max(start[:10], f"{DATA_START_YEAR}-01-01")
+        self._until = end[:10]
         cutoff = await asyncio.to_thread(self._latest_available)
         return daily_period_ids(clamped_start, end[:10], cutoff=cutoff)
 
@@ -128,7 +138,7 @@ class SeNorgePlugin(BaseDatasetPlugin):
             # The netCDF library reports THREDDS down as a bare I/O error; this says so first.
             if not _published(url):
                 raise FileNotFoundError(f"seNorge has no file for {year} at {url}")
-            # Without dask chunks: the values are requested by _read_day, for the bbox only.
+            # Without dask chunks: the values are requested by _read_month, for the bbox only.
             self._cache_ds = xr.open_dataset(url, engine="netcdf4")
             self._cache_year = year
         assert self._cache_ds is not None
@@ -142,20 +152,36 @@ class SeNorgePlugin(BaseDatasetPlugin):
         columns = _positions(source["X"].values, clipped["x"].values)
         times = self._cache_ds["time"].values
         time_index = int(np.flatnonzero(times == source["time"].values[0])[0])
-        url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
-        read = (_read_day, self._client, url, self.variable, time_index, rows, columns)
-        try:
-            values = await asyncio.to_thread(*read)
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("seNorge %s failed (%s), reading it once more", day, exc)
-            await asyncio.sleep(READ_RETRY_PAUSE)
-            values = await asyncio.to_thread(*read)
+        block = self._block
+        if block is None or block[:3] != (year, rows, columns) or not 0 <= time_index - block[3] < len(block[4]):
+            values = await self._read_month(year, times, time_index, rows, columns)
+            block = self._block = (year, rows, columns, time_index, values)
+        offset = time_index - block[3]
+        values = block[4][offset : offset + 1].copy()
         fill = self._cache_ds[self.variable].encoding.get("_FillValue")
         if fill is not None:
             values[values == np.float32(fill)] = np.nan
         part = source.isel(Y=rows, X=columns)
         part[self.variable] = part[self.variable].copy(data=values)
         return normalize_period(part, variable=self.variable, bbox=bbox).load()
+
+    async def _read_month(self, year: int, times: np.ndarray, first: int, rows: slice, columns: slice) -> np.ndarray:
+        """The values from day ``first`` to the end of its month or of the range asked for, in one request."""
+        month = times[first].astype("datetime64[M]")
+        last = int(np.flatnonzero(times.astype("datetime64[M]") == month)[-1])
+        if self._until is not None:
+            # By day: seNorge's days are stamped 06:00, after the midnight of a bare date.
+            days = times.astype("datetime64[D]")
+            last = min(last, max(first, int(np.searchsorted(days, np.datetime64(self._until, "D"), side="right")) - 1))
+        url = f"{THREDDS_BASE}/seNorge2018_{year}.nc"
+        logger.info("Reading seNorge %s, %d days", str(times[first])[:10], last - first + 1)
+        read = (_read_days, self._client, url, self.variable, slice(first, last + 1), rows, columns)
+        try:
+            return await asyncio.to_thread(*read)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("seNorge from %s failed (%s), reading it once more", str(times[first])[:10], exc)
+            await asyncio.sleep(READ_RETRY_PAUSE)
+            return await asyncio.to_thread(*read)
 
 
 def _positions(source: np.ndarray, kept: np.ndarray) -> slice:
@@ -164,16 +190,16 @@ def _positions(source: np.ndarray, kept: np.ndarray) -> slice:
     return slice(int(found.min()), int(found.max()) + 1)
 
 
-def _read_day(
-    client: httpx.Client, url: str, variable: str, time_index: int, rows: slice, columns: slice
+def _read_days(
+    client: httpx.Client, url: str, variable: str, days: slice, rows: slice, columns: slice
 ) -> np.ndarray:
-    """One day's float32 values for ``rows`` x ``columns``, from a DAP2 request with a timeout.
+    """The float32 values of ``days`` x ``rows`` x ``columns``, from one DAP2 request with a timeout.
 
     The response is the request's DDS, a ``Data:`` line, and the array in XDR: its length
     twice as big-endian int32, then the values as big-endian float32.
     """
     constraint = (
-        f"{variable}.{variable}[{time_index}:1:{time_index}]"
+        f"{variable}.{variable}[{days.start}:1:{days.stop - 1}]"
         f"[{rows.start}:1:{rows.stop - 1}][{columns.start}:1:{columns.stop - 1}]"
     )
     # THREDDS answers 400 to unencoded brackets in a query.
@@ -183,7 +209,7 @@ def _read_day(
     header, separator, data = response.content.partition(b"\nData:\n")
     if not separator or b"Float32" not in header:
         raise ValueError(f"Unexpected OPeNDAP response for {variable} from {url}: {header[:200]!r}")
-    shape = (1, rows.stop - rows.start, columns.stop - columns.start)
+    shape = (days.stop - days.start, rows.stop - rows.start, columns.stop - columns.start)
     count = int.from_bytes(data[:4], "big")
     if count != shape[0] * shape[1] * shape[2]:
         raise ValueError(f"OPeNDAP returned {count} values for {variable}, expected {shape}")
